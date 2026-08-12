@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# managed
+**.data.json
+**.node-persist**
+**_IGNORE_**
+# end managed

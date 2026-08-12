@@ -1,0 +1,11 @@
+{
+  "name": "Video Frame Studio",
+  "description": "A responsive webcam recorder and custom frame overlay studio with stage progression and non-vibgyor neutral aesthetic.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

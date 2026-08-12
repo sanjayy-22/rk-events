@@ -1,0 +1,15 @@
+
+      <svg width="100%" height="100%" viewBox="0 0 1000 562.5" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">
+        <!-- Corner Crosshairs -->
+        <path d="M 40 80 L 40 40 L 80 40" stroke="#f8fafc" stroke-width="3" fill="none" opacity="0.8"/>
+        <path d="M 960 80 L 960 40 L 920 40" stroke="#f8fafc" stroke-width="3" fill="none" opacity="0.8"/>
+        <path d="M 40 482.5 L 40 522.5 L 80 522.5" stroke="#f8fafc" stroke-width="3" fill="none" opacity="0.8"/>
+        <path d="M 960 482.5 L 960 522.5 L 920 522.5" stroke="#f8fafc" stroke-width="3" fill="none" opacity="0.8"/>
+        <!-- Center Target Reticle -->
+        <circle cx="500" cy="281.25" r="30" stroke="#e2e8f0" stroke-width="1.5" fill="none" opacity="0.3" stroke-dasharray="4 4"/>
+        <line x1="480" y1="281.25" x2="520" y2="281.25" stroke="#e2e8f0" stroke-width="1.5" opacity="0.5"/>
+        <line x1="500" y1="261.25" x2="500" y2="301.25" stroke="#e2e8f0" stroke-width="1.5" opacity="0.5"/>
+        <!-- Frame Rule Lines -->
+        <rect x="50" y="50" width="900" height="462.5" stroke="#94a3b8" stroke-width="1" fill="none" opacity="0.25" stroke-dasharray="8 8"/>
+      </svg>
+    
