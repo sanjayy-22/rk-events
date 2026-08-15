@@ -70,7 +70,7 @@ export const FFSendModal: React.FC<FFSendModalProps> = ({
             <div className="py-10 flex flex-col items-center gap-3">
               <RefreshCw className="w-10 h-10 text-emerald-500 animate-spin" />
               <p className="text-sm font-semibold text-zinc-800 dark:text-zinc-200">
-                Uploading clip via <code className="px-1.5 py-0.5 rounded bg-zinc-200 dark:bg-zinc-800 font-mono text-xs">ffsend.exe</code>…
+                Uploading clip securely…
               </p>
               <p className="text-xs text-zinc-400">Generating secure share link & QR code</p>
             </div>

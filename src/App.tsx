@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { CameraDevice, OverlayFrame, RecordedClip, StudioStage } from './types';
+import { CameraDevice, OverlayFrame, RecordedClip, MusicTrack, StudioStage } from './types';
 import { PRESET_FRAMES } from './data/frames';
 import { Header } from './components/Header';
 import { VideoPreview } from './components/VideoPreview';
@@ -10,9 +10,21 @@ import { StageExport } from './components/StageExport';
 import { ProcessingOverlay } from './components/ProcessingOverlay';
 import { WhatsAppShareModal } from './components/WhatsAppShareModal';
 import { FFSendModal } from './components/FFSendModal';
+import { MobileRemoteTrigger } from './components/MobileRemoteTrigger';
+import { RemoteShutterModal } from './components/RemoteShutterModal';
 import { syncFrameToOBS } from './lib/obsSync';
 
 export default function App() {
+  // If loaded with ?mode=remote or /remote, render full-screen touch remote shutter
+  const isRemoteMode = typeof window !== 'undefined' && (
+    window.location.search.includes('mode=remote') ||
+    window.location.pathname === '/remote'
+  );
+
+  if (isRemoteMode) {
+    return <MobileRemoteTrigger />;
+  }
+
   // Theme state: dark studio neutral by default
   const [isDarkMode, setIsDarkMode] = useState<boolean>(true);
 
@@ -62,7 +74,7 @@ export default function App() {
   const [textContent, setTextContent] = useState<string>('');
 
   // Music Track State
-  const [musicTrack, setMusicTrack] = useState<{ name: string; url: string } | null>(null);
+  const [musicTrack, setMusicTrack] = useState<MusicTrack | null>(null);
   const musicAudioRef = useRef<HTMLAudioElement | null>(null);
 
   // Recording State
@@ -104,6 +116,9 @@ export default function App() {
   const [isFFSendLoading, setIsFFSendLoading] = useState<boolean>(false);
   const [ffsendError, setFFSendError] = useState<string | null>(null);
   const [activeFFSendClip, setActiveFFSendClip] = useState<RecordedClip | null>(null);
+
+  // Phone Remote Shutter Modal state
+  const [isRemoteModalOpen, setIsRemoteModalOpen] = useState<boolean>(false);
 
   const handleUploadFFSend = useCallback(async (clip?: RecordedClip) => {
     setIsFFSendModalOpen(true);
@@ -239,16 +254,25 @@ export default function App() {
 
       const videoInputs = devices
         .filter((d) => d.kind === 'videoinput')
-        .map((d, index) => ({
-          deviceId: d.deviceId || `webcam-${index}`,
-          label: d.label || `Camera ${index + 1}`,
-        }));
+        .map((d, index) => {
+          const isCamo = d.label && /camo/i.test(d.label);
+          return {
+            deviceId: d.deviceId || `webcam-${index}`,
+            label: isCamo ? `📱 ${d.label} (Camo Connected)` : (d.label || `Camera ${index + 1}`),
+          };
+        });
 
       const combined = [...videoInputs, ...virtualDevices];
       setCameraDevices(combined);
 
-      // Only auto-select a default if nothing is selected yet
-      if (!selectedDeviceIdRef.current && combined.length > 0) {
+      // Auto-prioritize Camo Camera if connected!
+      const camoDevice = videoInputs.find((d) => /camo/i.test(d.label));
+      if (camoDevice) {
+        // If no device or previously using a virtual test pattern, switch straight to Camo!
+        if (!selectedDeviceIdRef.current || selectedDeviceIdRef.current.startsWith('virtual-')) {
+          setSelectedDeviceId(camoDevice.deviceId);
+        }
+      } else if (!selectedDeviceIdRef.current && combined.length > 0) {
         setSelectedDeviceId(combined[0].deviceId);
       }
     } catch {
@@ -295,11 +319,12 @@ export default function App() {
           streamRef.current = null;
         }
 
+        const isPortrait = aspectMode === 'portrait';
         const constraints: MediaStreamConstraints = {
           video: {
             deviceId: selectedDeviceId ? { exact: selectedDeviceId } : undefined,
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
+            width: isPortrait ? { ideal: 1080, min: 720 } : { ideal: 1920, min: 1280 },
+            height: isPortrait ? { ideal: 1920, min: 1080 } : { ideal: 1080, min: 720 },
           },
           audio: micOn,
         };
@@ -371,6 +396,217 @@ export default function App() {
     };
   }, [isRecording, stopRecording]);
 
+  // Reusable Video Processor for both live camera recordings and uploaded video files
+  const processVideoBlob = async (blob: Blob, initialDuration = 30, sourceLabel = 'Camera Recording') => {
+    let clipUrl = URL.createObjectURL(blob);
+    let isFFmpegProcessed = false;
+
+    // Show processing overlay
+    setIsProcessing(true);
+    setProcessingProgress(0);
+    setProcessingPhase('uploading');
+    setProcessingStatus('Uploading video…');
+    setProcessingError('');
+
+    try {
+      // Step 1: Upload blob and get jobId
+      setProcessingProgress(5);
+      const uploadRes = await fetch('/api/process-video', {
+        method: 'POST',
+        body: blob,
+      });
+      const uploadData = await uploadRes.json();
+
+      if (!uploadData.success || !uploadData.jobId) {
+        throw new Error(uploadData.error || 'Upload failed');
+      }
+
+      const jobId = uploadData.jobId;
+      setProcessingProgress(8);
+
+      // Step 1.5: Upload the original music file (if active)
+      if (musicTrack) {
+        setProcessingStatus('Uploading music…');
+        try {
+          const audioRes = await fetch(musicTrack.url);
+          const audioAttachment = await audioRes.blob();
+          if (audioAttachment && audioAttachment.size > 0) {
+            const sTime = musicTrack.startTime || 0;
+            const eTime = musicTrack.endTime !== undefined ? musicTrack.endTime : (sTime + 30);
+            await fetch(`/api/process-video-audio?jobId=${jobId}&startTime=${sTime}&endTime=${eTime}`, {
+              method: 'POST',
+              headers: { 'Content-Type': audioAttachment.type || 'audio/mpeg' },
+              body: audioAttachment,
+            });
+            setProcessingStatus('Music merged — processing video…');
+          }
+        } catch (e) {
+          console.warn('Music upload failed, continuing without merge:', e);
+        }
+      }
+
+      // Step 1.6: If Frame Overlay is selected, burn it directly into the video
+      if (selectedFrame && selectedFrame.id !== 'none') {
+        setProcessingStatus('Merging frame overlay onto video…');
+        try {
+          const targetW = aspectMode === 'portrait' ? 1080 : 1920;
+          const targetH = aspectMode === 'portrait' ? 1920 : 1080;
+          
+          const canvas = document.createElement('canvas');
+          canvas.width = targetW;
+          canvas.height = targetH;
+          const ctx = canvas.getContext('2d');
+          
+          if (ctx) {
+            ctx.clearRect(0, 0, targetW, targetH);
+            const frameBlob = await new Promise<Blob | null>((resolve) => {
+              const img = new Image();
+              img.crossOrigin = 'anonymous';
+              img.onload = () => {
+                ctx.drawImage(img, 0, 0, targetW, targetH);
+                canvas.toBlob((b) => resolve(b), 'image/png');
+              };
+              img.onerror = (err) => {
+                console.warn('Frame image draw error:', err);
+                resolve(null);
+              };
+
+              if (selectedFrame.type === 'preset' && selectedFrame.svgContent) {
+                // Ensure SVG string is well-formed with dimensions
+                let svgStr = selectedFrame.svgContent.trim();
+                if (!svgStr.includes('xmlns=')) {
+                  svgStr = svgStr.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"');
+                }
+                const svgBlob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
+                img.src = URL.createObjectURL(svgBlob);
+              } else if (selectedFrame.url) {
+                img.src = selectedFrame.url;
+              } else {
+                resolve(null);
+              }
+            });
+
+            if (frameBlob && frameBlob.size > 0) {
+              await fetch(`/api/process-video-frame?jobId=${jobId}&opacity=${frameOpacity}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'image/png' },
+                body: frameBlob,
+              });
+              setProcessingStatus('Frame overlay merged — processing video…');
+            }
+          }
+        } catch (e) {
+          console.warn('Frame overlay upload failed, continuing without frame:', e);
+        }
+      }
+
+      setProcessingProgress(10);
+      setProcessingPhase('processing');
+      setProcessingStatus('Starting FFmpeg processing…');
+
+      // Step 2: Open SSE stream for progress
+      await new Promise<void>((resolve, reject) => {
+        const revQuery = enableReverseRef.current
+          ? `&enableReverse=true&reverseStart=${reverseStartRef.current}&reverseEnd=${reverseEndRef.current}`
+          : '';
+        const aspectQuery = `&aspect=${aspectMode}`;
+        const evtSource = new EventSource(`/api/process-video-progress?jobId=${jobId}${revQuery}${aspectQuery}`);
+
+        evtSource.addEventListener('progress', (e: MessageEvent) => {
+          try {
+            const data = JSON.parse(e.data);
+            const mappedProgress = 10 + Math.round((data.progress / 100) * 85);
+            setProcessingProgress(Math.min(mappedProgress, 100));
+            if (data.phase) setProcessingPhase(data.phase as any);
+            if (data.status) setProcessingStatus(data.status);
+          } catch {
+            // ignore parse errors
+          }
+        });
+
+        evtSource.addEventListener('complete', (e: MessageEvent) => {
+          try {
+            const data = JSON.parse(e.data);
+            if (data.success && data.processedVideo) {
+              clipUrl = data.processedVideo;
+              isFFmpegProcessed = true;
+            }
+          } catch {
+            // ignore
+          }
+          evtSource.close();
+          resolve();
+        });
+
+        evtSource.addEventListener('error', (e: any) => {
+          if (e.data) {
+            try {
+              const data = JSON.parse(e.data);
+              reject(new Error(data.error || 'Processing failed'));
+            } catch {
+              reject(new Error('Processing failed'));
+            }
+          } else {
+            reject(new Error('Connection to processing server lost'));
+          }
+          evtSource.close();
+        });
+      });
+
+      setProcessingProgress(100);
+      setProcessingPhase('complete');
+      setProcessingStatus('Processing complete!');
+
+      await new Promise((r) => setTimeout(r, 1200));
+    } catch (e: any) {
+      console.warn('FFmpeg video processing error:', e);
+      setProcessingPhase('error');
+      setProcessingError(e?.message || 'Video processing failed');
+      await new Promise((r) => setTimeout(r, 2500));
+    }
+
+    setIsProcessing(false);
+
+    const newClip: RecordedClip = {
+      id: `clip-${Date.now()}`,
+      url: clipUrl,
+      blob,
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      durationSeconds: Math.round(initialDuration),
+      thumbnailUrl: '',
+      frameName: isFFmpegProcessed ? 'FFMPEG SPEED RAMP' : (frameOverlayOn ? selectedFrame.name : 'NO FRAME'),
+      stageRecorded: isFFmpegProcessed ? `${sourceLabel} + Velocity Ramp` : sourceLabel,
+    };
+
+    setRecordedClips((prev) => [newClip, ...prev]);
+
+    if (isAutoModeRef.current) {
+      if (autoTargetRef.current === 'whatsapp') {
+        setWhatsAppClip(newClip);
+        setIsWhatsAppModalOpen(true);
+      } else if (autoTargetRef.current === 'download') {
+        handleUploadFFSend(newClip);
+      }
+    }
+  };
+
+  // Upload and process external video file
+  const handleUploadVideoFile = (file: File) => {
+    const tempVideo = document.createElement('video');
+    tempVideo.preload = 'metadata';
+    const blobUrl = URL.createObjectURL(file);
+    tempVideo.src = blobUrl;
+    tempVideo.onloadedmetadata = () => {
+      URL.revokeObjectURL(blobUrl);
+      const dur = tempVideo.duration && !isNaN(tempVideo.duration) && tempVideo.duration > 0 ? tempVideo.duration : 30;
+      processVideoBlob(file, dur, 'Imported Video');
+    };
+    tempVideo.onerror = () => {
+      URL.revokeObjectURL(blobUrl);
+      processVideoBlob(file, 30, 'Imported Video');
+    };
+  };
+
   // Toggle Recording Start / Stop
   const handleToggleRecord = () => {
     if (isRecording) {
@@ -381,7 +617,6 @@ export default function App() {
 
       let recordingStream: MediaStream | null = stream;
 
-      // If simulated feed, build stream from canvas captureStream if possible or create dummy clip
       if (!recordingStream) {
         const dummyCanvas = document.createElement('canvas');
         dummyCanvas.width = 1280;
@@ -399,17 +634,12 @@ export default function App() {
 
       if (!recordingStream) return;
 
-      // Merge Video tracks with microphone audio (if mic is on).
-      // NOTE: The uploaded music is NOT captured into the recording — it is
-      // played back for timing/monitoring and merged server-side from the
-      // original audio file after recording stops (crisp, no loopback loss).
       const finalTracks: MediaStreamTrack[] = [...recordingStream.getVideoTracks()];
 
-      // Start the uploaded music ONLY when recording begins (never before).
       if (musicAudioRef.current && musicTrack) {
         try {
           const audioEl = musicAudioRef.current;
-          audioEl.currentTime = 0;
+          audioEl.currentTime = musicTrack.startTime || 0;
           audioEl.play().catch(() => {});
         } catch (e) {
           console.warn('Could not start music at recording start:', e);
@@ -438,146 +668,9 @@ export default function App() {
           }
         };
 
-        recorder.onstop = async () => {
+        recorder.onstop = () => {
           const blob = new Blob(recordedChunksRef.current, { type: mimeType });
-          let clipUrl = URL.createObjectURL(blob);
-          let isFFmpegProcessed = false;
-
-          // Show processing overlay
-          setIsProcessing(true);
-          setProcessingProgress(0);
-          setProcessingPhase('uploading');
-          setProcessingStatus('Uploading video…');
-          setProcessingError('');
-
-          try {
-            // Step 1: Upload blob and get jobId
-            setProcessingProgress(5);
-            const uploadRes = await fetch('/api/process-video', {
-              method: 'POST',
-              body: blob,
-            });
-            const uploadData = await uploadRes.json();
-
-            if (!uploadData.success || !uploadData.jobId) {
-              throw new Error(uploadData.error || 'Upload failed');
-            }
-
-            const jobId = uploadData.jobId;
-            setProcessingProgress(8);
-
-            // Step 1.5: Upload the original music file — it gets merged onto
-            // the final video server-side (full quality, aligned to 30s).
-            if (musicTrack) {
-              setProcessingStatus('Uploading music…');
-              try {
-                const audioRes = await fetch(musicTrack.url);
-                const audioAttachment = await audioRes.blob();
-                if (audioAttachment && audioAttachment.size > 0) {
-                  await fetch(`/api/process-video-audio?jobId=${jobId}`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': audioAttachment.type || 'audio/mpeg' },
-                    body: audioAttachment,
-                  });
-                  setProcessingStatus('Music merged — processing video…');
-                }
-              } catch (e) {
-                console.warn('Music upload failed, continuing without merge:', e);
-              }
-            }
-            setProcessingProgress(10);
-            setProcessingPhase('processing');
-            setProcessingStatus('Starting FFmpeg processing…');
-
-            // Step 2: Open SSE stream for progress
-            await new Promise<void>((resolve, reject) => {
-              const revQuery = enableReverseRef.current
-                ? `&enableReverse=true&reverseStart=${reverseStartRef.current}&reverseEnd=${reverseEndRef.current}`
-                : '';
-              const evtSource = new EventSource(`/api/process-video-progress?jobId=${jobId}${revQuery}`);
-
-              evtSource.addEventListener('progress', (e: MessageEvent) => {
-                try {
-                  const data = JSON.parse(e.data);
-                  // Map progress 0-100 from FFmpeg to 10-95 display range
-                  const mappedProgress = 10 + Math.round((data.progress / 100) * 85);
-                  setProcessingProgress(Math.min(mappedProgress, 100));
-                  if (data.phase) setProcessingPhase(data.phase as any);
-                  if (data.status) setProcessingStatus(data.status);
-                } catch {
-                  // ignore parse errors
-                }
-              });
-
-              evtSource.addEventListener('complete', (e: MessageEvent) => {
-                try {
-                  const data = JSON.parse(e.data);
-                  if (data.success && data.processedVideo) {
-                    clipUrl = data.processedVideo;
-                    isFFmpegProcessed = true;
-                  }
-                } catch {
-                  // ignore
-                }
-                evtSource.close();
-                resolve();
-              });
-
-              evtSource.addEventListener('error', (e: any) => {
-                // Check if this is a custom error event with data
-                if (e.data) {
-                  try {
-                    const data = JSON.parse(e.data);
-                    reject(new Error(data.error || 'Processing failed'));
-                  } catch {
-                    reject(new Error('Processing failed'));
-                  }
-                } else {
-                  // SSE connection error
-                  reject(new Error('Connection to processing server lost'));
-                }
-                evtSource.close();
-              });
-            });
-
-            setProcessingProgress(100);
-            setProcessingPhase('complete');
-            setProcessingStatus('Processing complete!');
-
-            // Brief pause to show 100% before closing overlay
-            await new Promise((r) => setTimeout(r, 1200));
-          } catch (e: any) {
-            console.warn('FFmpeg video processing error:', e);
-            setProcessingPhase('error');
-            setProcessingError(e?.message || 'Video processing failed');
-            // Wait a moment so user can see error
-            await new Promise((r) => setTimeout(r, 2500));
-          }
-
-          setIsProcessing(false);
-
-          const newClip: RecordedClip = {
-            id: `clip-${Date.now()}`,
-            url: clipUrl,
-            blob,
-            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-            durationSeconds: Math.round(recordingTimeSeconds),
-            thumbnailUrl: '',
-            frameName: isFFmpegProcessed ? 'FFMPEG SPEED RAMP' : (frameOverlayOn ? selectedFrame.name : 'NO FRAME'),
-            stageRecorded: isFFmpegProcessed ? 'Stage 1 + FFmpeg Velocity Ramp' : 'Stage 1 Capture',
-          };
-
-          setRecordedClips((prev) => [newClip, ...prev]);
-
-          if (isAutoModeRef.current) {
-            if (autoTargetRef.current === 'whatsapp') {
-              setWhatsAppClip(newClip);
-              setIsWhatsAppModalOpen(true);
-            } else if (autoTargetRef.current === 'download') {
-              handleUploadFFSend(newClip);
-            }
-          }
-
+          processVideoBlob(blob, recordingTimeSeconds, 'Live Recording');
         };
 
         recorder.start(250);
@@ -640,10 +733,28 @@ export default function App() {
       URL.revokeObjectURL(musicTrack.url);
     }
     const url = URL.createObjectURL(file);
-    setMusicTrack({ name: file.name, url });
+    
+    // Determine audio duration
+    const tempAudio = new Audio(url);
+    tempAudio.addEventListener('loadedmetadata', () => {
+      const dur = tempAudio.duration && !isNaN(tempAudio.duration) && tempAudio.duration > 0
+        ? tempAudio.duration
+        : 180;
+      const initialEnd = Math.min(dur, 30);
+      setMusicTrack((prev) => (prev && prev.url === url ? { ...prev, duration: dur, endTime: initialEnd } : prev));
+    });
+
+    setMusicTrack({ name: file.name, url, duration: 180, startTime: 0, endTime: 30 });
     if (musicAudioRef.current) {
       musicAudioRef.current.src = url;
       musicAudioRef.current.load();
+    }
+  };
+
+  const handleUpdateMusicRange = (startTime: number, endTime: number) => {
+    setMusicTrack((prev) => (prev ? { ...prev, startTime, endTime } : null));
+    if (musicAudioRef.current) {
+      musicAudioRef.current.currentTime = startTime;
     }
   };
 
@@ -696,6 +807,55 @@ export default function App() {
   useEffect(() => {
     handleToggleRecordRef.current = handleToggleRecord;
   }, [handleToggleRecord]);
+
+  // Real-time Phone Remote Touch / Camo Trigger SSE listener
+  useEffect(() => {
+    let evtSource: EventSource | null = null;
+
+    const connectRemoteSSE = () => {
+      evtSource = new EventSource('/api/remote/events');
+
+      evtSource.addEventListener('trigger', (e: MessageEvent) => {
+        try {
+          const data = JSON.parse(e.data);
+          if (data.action === 'toggle' || data.action === 'start' || data.action === 'stop') {
+            console.log('[Remote] ⚡ Phone Screen Touched -> Triggering Record!');
+            handleToggleRecordRef.current();
+          } else if (data.action === 'scene' && data.scene) {
+            handleSelectScene(data.scene);
+          }
+        } catch {
+          // ignore parse errors
+        }
+      });
+
+      evtSource.onerror = () => {
+        evtSource?.close();
+        setTimeout(connectRemoteSSE, 3000);
+      };
+    };
+
+    connectRemoteSSE();
+    return () => {
+      if (evtSource) evtSource.close();
+    };
+  }, [handleSelectScene]);
+
+  // Sync Studio state to phone remotes in real-time
+  useEffect(() => {
+    fetch('/api/remote/sync-state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        isRecording,
+        recordingTimeSeconds,
+        isProcessing,
+        processingProgress,
+        processingPhase,
+        activeScene,
+      }),
+    }).catch(() => {});
+  }, [isRecording, recordingTimeSeconds, isProcessing, processingProgress, processingPhase, activeScene]);
 
   // Keyboard Hotkeys: Press 1, 2, 3, or 4 to switch scenes, Space for Record
   useEffect(() => {
@@ -756,6 +916,7 @@ export default function App() {
                 selectedDeviceId={selectedDeviceId}
                 aspectMode={aspectMode}
                 onSelectAspectMode={setAspectMode}
+                onToggleRecord={handleToggleRecord}
               />
             </div>
 
@@ -776,13 +937,13 @@ export default function App() {
                 frameOverlayOn={frameOverlayOn}
                 onToggleFrameOverlay={() => setFrameOverlayOn(!frameOverlayOn)}
                 selectedFrame={selectedFrame}
-                textContent={textContent}
-                onTextContentChange={setTextContent}
                 currentStage={currentStage}
                 onNextStage={handleNextStage}
                 musicTrack={musicTrack}
                 onUploadMusic={handleMusicUpload}
+                onUpdateMusicRange={handleUpdateMusicRange}
                 onRemoveMusic={handleRemoveMusic}
+                onUploadVideo={handleUploadVideoFile}
                 musicAudioRef={musicAudioRef}
               />
             </div>

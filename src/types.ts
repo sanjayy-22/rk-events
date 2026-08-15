@@ -16,6 +16,14 @@ export interface OverlayFrame {
   opacity?: number;
 }
 
+export interface MusicTrack {
+  name: string;
+  url: string;
+  duration?: number;
+  startTime?: number;
+  endTime?: number;
+}
+
 export interface RecordedClip {
   id: string;
   url: string;

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { StudioStage } from '../types';
-import { Camera, Layers, Download, Moon, Sun, Maximize2, Edit3, Check, Zap, Tv } from 'lucide-react';
+import { Camera, Layers, Download, Moon, Sun, Maximize2, Edit3, Check, Zap, Tv, Smartphone } from 'lucide-react';
 
 interface HeaderProps {
   currentStage: StudioStage;
@@ -121,8 +121,6 @@ export const Header: React.FC<HeaderProps> = ({
                 </span>
               )}
             </button>
-
-            <div className="h-4 w-px bg-zinc-300 dark:bg-zinc-700 mx-1" />
 
             {/* Auto Mode Target Dropdown Selector */}
             <div className="flex items-center gap-1 bg-zinc-200/60 dark:bg-zinc-800/80 p-0.5 rounded-lg border border-zinc-300 dark:border-zinc-700">

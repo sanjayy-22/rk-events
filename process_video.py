@@ -269,7 +269,7 @@ def get_atempo_filter(speed):
         return ",".join(filters)
     return f"atempo={speed}"
 
-def build_filter_complex(segments, has_audio):
+def build_filter_complex(segments, has_audio, target_width=None, target_height=None, has_overlay=False, overlay_opacity=1.0):
     """
     Constructs the FFmpeg -filter_complex string to:
     1. Trim the video/audio into speed segments.
@@ -277,6 +277,8 @@ def build_filter_complex(segments, has_audio):
     3. Change video speed using setpts.
     4. Change audio speed using atempo.
     5. Concatenate speed segments.
+    6. Scale and crop to exact target resolution (1080x1920 for 9:16 portrait).
+    7. Burn frame overlay on top of video if provided.
     """
     filter_parts = []
     num_segs = len(segments)
@@ -323,6 +325,27 @@ def build_filter_complex(segments, has_audio):
             f"{concat_inputs}concat=n={num_segs}:v=1:a=0[v_concat]"
         )
         
+    # 3. Scale and crop to exact resolution (1080x1920 for 9:16 portrait)
+    scaled_label = "[v_scaled]" if has_overlay else "[v_final]"
+    if target_width and target_height:
+        filter_parts.append(
+            f"[v_concat]scale={target_width}:{target_height}:force_original_aspect_ratio=increase,crop={target_width}:{target_height},setsar=1{scaled_label}"
+        )
+    else:
+        filter_parts.append(f"[v_concat]null{scaled_label}")
+
+    # 4. Burn Frame Overlay
+    if has_overlay:
+        if overlay_opacity < 0.99:
+            filter_parts.append(
+                f"[1:v]scale={target_width}:{target_height},format=rgba,colorchannelmixer=aa={overlay_opacity:.2f}[ov]"
+            )
+        else:
+            filter_parts.append(
+                f"[1:v]scale={target_width}:{target_height},format=rgba[ov]"
+            )
+        filter_parts.append(f"[v_scaled][ov]overlay=0:0:format=auto,setsar=1[v_final]")
+        
     return ";".join(filter_parts)
 
 def parse_time_to_seconds(time_str):
@@ -342,17 +365,25 @@ def parse_time_to_seconds(time_str):
     except ValueError:
         return 0.0
 
-def merge_original_audio(output_path, audio_path, ffmpeg_path):
+def merge_original_audio(output_path, audio_path, ffmpeg_path, audio_start=0.0, audio_end=None):
     """
-    Mix the original uploaded audio file onto the processed video.
+    Mix the cropped audio file onto the processed video starting at audio_start seconds.
+    If audio_end is given and > audio_start, clips exactly (audio_end - audio_start) seconds.
     The audio loops (`-stream_loop -1`) so short tracks cover the full video,
     and `-shortest` stops both tracks at the end of the recording.
-    Only needed when the recording itself has no audio track.
     """
     tmp_path = output_path + "_merged.mp4"
     cmd = [
         ffmpeg_path, "-y",
         "-i", output_path,
+    ]
+    if audio_start > 0.01:
+        cmd.extend(["-ss", f"{audio_start:.2f}"])
+    if audio_end is not None and audio_end > audio_start:
+        clip_duration = audio_end - audio_start
+        cmd.extend(["-t", f"{clip_duration:.2f}"])
+        
+    cmd.extend([
         "-stream_loop", "-1",
         "-i", audio_path,
         "-map", "0:v:0",
@@ -363,11 +394,12 @@ def merge_original_audio(output_path, audio_path, ffmpeg_path):
         "-shortest",
         "-movflags", "+faststart",
         tmp_path
-    ]
+    ])
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if res.returncode == 0 and os.path.exists(tmp_path):
         os.replace(tmp_path, output_path)
-        print("MERGE_OK: original audio mixed onto final video")
+        end_info = f" to {audio_end:.2f}s" if audio_end is not None else ""
+        print(f"MERGE_OK: original audio mixed onto final video (range: {audio_start:.2f}s{end_info})")
         return True
     keep_stderr = res.stderr[-800:] if res.stderr else ""
     print(f"MERGE FAILED: {keep_stderr}", file=sys.stderr)
@@ -408,20 +440,55 @@ def process_video(args):
     
     total_output_duration = sum(seg["duration_out"] for seg in segments)
     print(f"Total calculated output duration: {total_output_duration:.2f}s")
+
+    # Determine target resolution (9:16 portrait -> 1080x1920, 16:9 landscape -> 1920x1080)
+    target_w = args.target_width
+    target_h = args.target_height
+    if not target_w or not target_h:
+        if args.aspect == "portrait" or (args.aspect is None and info["height"] > info["width"]):
+            target_w = 1080
+            target_h = 1920
+        elif args.aspect == "landscape" or (args.aspect is None and info["width"] >= info["height"]):
+            target_w = 1920
+            target_h = 1080
+        else:
+            # Default to 1080x1920 portrait (9:16) for 'fit' or unknown aspect
+            target_w = 1080
+            target_h = 1920
+
+    label = '9:16 Portrait' if target_h > target_w else '16:9 Landscape'
+    print(f"Output Target Resolution: {target_w}x{target_h} ({label})")
     
+    # Check if frame overlay is provided and exists
+    has_overlay = bool(args.overlay and os.path.exists(args.overlay))
+    overlay_opacity = getattr(args, 'overlay_opacity', 1.0)
+    if overlay_opacity is None:
+        overlay_opacity = 1.0
+    if has_overlay:
+        print(f"Applying Frame Overlay from: {args.overlay} (opacity={overlay_opacity})")
+
     # Generate the complex filter graph
     filter_complex = build_filter_complex(
         segments,
-        info["has_audio"]
+        info["has_audio"],
+        target_width=target_w,
+        target_height=target_h,
+        has_overlay=has_overlay,
+        overlay_opacity=overlay_opacity
     )
     
     # Assemble FFmpeg command
     cmd = [
         ffmpeg_path, "-y",
         "-i", working_input,
-        "-filter_complex", filter_complex,
-        "-map", "[v_concat]"
     ]
+    if has_overlay:
+        cmd.extend(["-i", args.overlay])
+        
+    cmd.extend([
+        "-filter_complex", filter_complex,
+        "-map", "[v_final]"
+    ])
     if info["has_audio"]:
         cmd.extend(["-map", "[a_concat]"])
         
@@ -443,7 +510,6 @@ def process_video(args):
     print("Processing started...")
     
     # Run FFmpeg and capture progress via stderr
-    # FFmpeg writes progress info to stderr
     process = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -468,7 +534,6 @@ def process_video(args):
                 current_time = parse_time_to_seconds(time_str)
                 if total_output_duration > 0:
                     progress = int(min(100, (current_time / total_output_duration) * 100))
-                    # Print output to stdout for consumption
                     print(f"PROGRESS:{progress}", flush=True)
                 
     # Check execution status
@@ -485,7 +550,9 @@ def process_video(args):
         print("PROGRESS:100", flush=True)
         print(f"SUCCESS: Output saved to {args.output}")
         if args.audio and os.path.exists(args.audio):
-            merged = merge_original_audio(args.output, args.audio, ffmpeg_path)
+            audio_start_val = getattr(args, 'audio_start', 0.0) or 0.0
+            audio_end_val = getattr(args, 'audio_end', None)
+            merged = merge_original_audio(args.output, args.audio, ffmpeg_path, audio_start=audio_start_val, audio_end=audio_end_val)
             if not merged:
                 print("WARNING: audio merge failed, final video has no music", file=sys.stderr)
         return True
@@ -507,12 +574,26 @@ def main():
                         help="Speed factor for fast segments (default: 2.0)")
     parser.add_argument("--audio", default=None,
                         help="Path to an audio file to merge into the final video (optional)")
+    parser.add_argument("--audio-start", type=float, default=0.0,
+                        help="Start offset in seconds for merged audio track")
+    parser.add_argument("--audio-end", type=float, default=None,
+                        help="End offset in seconds for cropped audio track")
+    parser.add_argument("--overlay", default=None,
+                        help="Path to frame overlay image (PNG/SVG) to burn onto the video")
+    parser.add_argument("--overlay-opacity", type=float, default=1.0,
+                        help="Opacity of the frame overlay (0.0 to 1.0)")
     parser.add_argument("--enable-reverse", action="store_true",
                         help="Enable video reversal for a specified time window")
     parser.add_argument("--reverse-start", type=float, default=None,
                         help="Start time in seconds for video reversal")
     parser.add_argument("--reverse-end", type=float, default=None,
                         help="End time in seconds for video reversal")
+    parser.add_argument("--aspect", choices=["portrait", "landscape", "fit"], default=None,
+                        help="Target aspect ratio ('portrait' for 1080x1920, 'landscape' for 1920x1080)")
+    parser.add_argument("--target-width", type=int, default=None,
+                        help="Target output video pixel width (e.g. 1080)")
+    parser.add_argument("--target-height", type=int, default=None,
+                        help="Target output video pixel height (e.g. 1920)")
                         
     args = parser.parse_args()
     
